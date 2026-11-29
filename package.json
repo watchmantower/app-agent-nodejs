@@ -1,6 +1,6 @@
 {
   "name": "@watchman-tower/app-agent-nodejs",
-  "version": "0.0.13",
+  "version": "0.1.0",
   "description": "Watchman Tower App Agent for Node.js applications",
   "homepage": "https://watchmantower.com",
   "bugs": {
