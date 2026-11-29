@@ -5,4 +5,5 @@ export type {
   ExpressMiddlewareOptions,
   HttpTelemetryOptions,
   RuntimeTelemetryOptions,
+  ScannerTrafficOptions,
 } from "./types";

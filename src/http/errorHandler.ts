@@ -23,8 +23,28 @@ function getErrorName(err: any) {
   return truncate(err?.name || "Error", 120) || "Error";
 }
 
+// Error messages often carry user data: Mongo duplicate-key errors quote the
+// value, validation errors echo input, upstream errors include URLs with tokens.
+// Mask the usual suspects before anything leaves the process.
+const MESSAGE_SCRUBBERS: Array<[RegExp, string]> = [
+  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@"']+@/gi, "$1<credentials>@"],
+  [/[^\s@"'<>(){}[\],;:]+@[^\s@"'<>(){}[\],;:]+\.[A-Za-z]{2,}/g, "<email>"],
+  [/\b(?:Bearer|Basic)\s+[^\s"']+/gi, "<credentials>"],
+  [/\?[^\s"'#]+/g, "?<query>"],
+  [/\b[0-9a-f]{16,}\b/gi, "<id>"],
+  // Long opaque strings that contain a digit (API keys, session ids), not long words.
+  [/\b(?=[A-Za-z0-9_\-+=]*\d)[A-Za-z0-9_\-+=]{32,}/g, "<token>"],
+  [/\d{6,}/g, "<number>"],
+];
+
+export function scrubMessage(message: string): string {
+  return MESSAGE_SCRUBBERS.reduce((value, [pattern, replacement]) => value.replace(pattern, replacement), message);
+}
+
 function getErrorMessage(err: any, maxLength: number) {
-  return truncate(err?.message || "Unhandled error", maxLength) || "Unhandled error";
+  const raw = typeof err?.message === "string" && err.message ? err.message : "Unhandled error";
+  // Truncate before and after scrubbing: bounded regex input, bounded output.
+  return truncate(scrubMessage(truncate(raw, maxLength * 2)), maxLength) || "Unhandled error";
 }
 
 export function createErrorHandler(

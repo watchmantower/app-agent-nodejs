@@ -25,6 +25,11 @@ type Metric = {
 
 const DEFAULT_BUCKETS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 const DEFAULT_MAX_ROUTES = 500;
+const DEFAULT_MAX_UNMATCHED_ROUTES = 50;
+/** Requests that matched no Express route once the unmatched budget is spent. */
+export const UNMATCHED_ROUTE = "<unmatched>";
+/** Recorded when the client closed the connection before the response finished (nginx convention). */
+export const CLIENT_CLOSED_STATUS = 499;
 const DEFAULT_MAX_ROUTE_LENGTH = 160;
 const MAX_SEGMENT_LENGTH = 48;
 
@@ -59,13 +64,12 @@ export function normalizeRoute(req: Request, maxRouteLength: number): string {
     return `${baseUrl}${routePath}`.slice(0, maxRouteLength);
   }
 
-  // fallback: req.path query içermez zaten
+  // Fallback: req.path never contains the query string.
   const raw = `${baseUrl}${req.path || ""}`;
   return raw.split("/").map(maskPathSegment).join("/").slice(0, maxRouteLength);
 }
 
 function makeKey(method: string, route: string, status: number): Key {
-  // high cardinality istemiyoruz → route normalize zaten
   return `${method}|${route}|${status}`;
 }
 
@@ -94,13 +98,15 @@ function serializeBuckets(buckets: Bucket[]): SerializedBucket[] {
 export class HttpMetricsStore {
   private map = new Map<Key, Metric>();
   private droppedCount = 0;
+  private unmatchedKeys = 0;
 
-  record(method: string, route: string, status: number, durationMs: number) {
+  record(method: string, route: string, status: number, durationMs: number, matched = true) {
     const key = makeKey(method, route, status);
     let m = this.map.get(key);
     if (!m) {
       m = { count: 0, errCount: 0, buckets: makeBuckets() };
       this.map.set(key, m);
+      if (!matched && route !== UNMATCHED_ROUTE) this.unmatchedKeys += 1;
     }
 
     m.count += 1;
@@ -141,12 +147,18 @@ export class HttpMetricsStore {
     const droppedCount = this.droppedCount;
     this.map.clear();
     this.droppedCount = 0;
+    this.unmatchedKeys = 0;
 
     return { metrics, droppedCount };
   }
 
   size() {
     return this.map.size;
+  }
+
+  /** Distinct keys created by requests that matched no Express route. */
+  unmatchedSize() {
+    return this.unmatchedKeys;
   }
 }
 
@@ -159,20 +171,22 @@ export function createExpressMiddleware(
   }
 ): RequestHandler {
   const maxRoutes = opts?.maxRoutes ?? opts?.maxKeys ?? DEFAULT_MAX_ROUTES;
+  const maxUnmatchedRoutes = opts?.maxUnmatchedRoutes ?? DEFAULT_MAX_UNMATCHED_ROUTES;
   const maxRouteLength = opts?.maxRouteLength ?? DEFAULT_MAX_ROUTE_LENGTH;
   const ignorePaths = opts?.ignorePaths ?? [];
   const sampleRate = Math.min(Math.max(opts?.sampleRate ?? 1, 0), 1);
 
   return function appAgentExpress(req, res, next) {
-    const start = Date.now();
+    const start = process.hrtime.bigint();
+    let observed = false;
 
-    res.on("finish", () => {
+    const observe = (status: number) => {
+      if (observed) return;
+      observed = true;
       try {
         if (shouldIgnorePath(req, ignorePaths)) return;
         if (sampleRate <= 0 || Math.random() > sampleRate) return;
 
-        const route = normalizeRoute(req, maxRouteLength);
-        const status = res.statusCode;
         const scannerTraffic = classifyScannerTraffic(req, opts?.scannerTraffic);
         if (scannerTraffic) {
           if (opts?.scannerTraffic?.report || opts?.scannerTraffic?.action === "metric") {
@@ -186,19 +200,35 @@ export function createExpressMiddleware(
           return;
         }
 
+        // Requests that matched no route (404s, bot noise, middleware-only answers)
+        // get their own small budget, so they can never push real routes out.
+        const matched = Boolean((req as any).route);
+        let route = normalizeRoute(req, maxRouteLength);
+        if (!matched && !collector.has(req.method, route, status) && collector.unmatchedSize() >= maxUnmatchedRoutes) {
+          route = UNMATCHED_ROUTE;
+        }
+
         if (collector.size() >= maxRoutes && !collector.has(req.method, route, status)) {
           collector.recordDropped();
           return;
         }
 
-        const durationMs = Date.now() - start;
+        const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
         collector.record({
           method: req.method,
           route,
           status,
           durationMs,
+          matched,
         });
       } catch {}
+    };
+
+    res.once("finish", () => observe(res.statusCode));
+    // 'finish' never fires when the client gives up first; those are often the
+    // slowest requests, so they are counted instead of silently disappearing.
+    res.once("close", () => {
+      if (!res.writableFinished) observe(CLIENT_CLOSED_STATUS);
     });
 
     next();

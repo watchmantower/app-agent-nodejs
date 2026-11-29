@@ -1,14 +1,14 @@
 const http = require("node:http");
 
 /** A local stand-in for metric's /app-agent/ingest. */
-async function startIngest() {
+async function startIngest({ status = 202 } = {}) {
   const received = [];
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       received.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(body) });
-      res.writeHead(202).end();
+      res.writeHead(status).end();
     });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));

@@ -27,6 +27,10 @@ before(async () => {
   });
   server.get("/bad", (req, res, next) => next(Object.assign(new Error("nope"), { status: 400 })));
   server.get("/favicon.ico", (req, res) => res.status(204).end());
+  server.get("/slow", (req, res) => setTimeout(() => res.end("late"), 400));
+  server.get("/leak", () => {
+    throw new Error('E11000 duplicate key error dup key: { email: "jane@example.com" }');
+  });
   server.use(AppAgent.errorHandler());
   server.use((err, req, res, next) => res.status(err.status || 500).json({ error: err.message }));
   app = await serve(server);
@@ -89,4 +93,46 @@ test("a flush with nothing recorded sends no http/error payloads", async () => {
   ingest.received.length = 0;
   await AppAgent.shutdown();
   assert.deepEqual(ingest.received.map((r) => r.body.type).filter((t) => t !== "runtime"), []);
+});
+
+test("unmatched paths cannot push real routes out of the route budget", async () => {
+  ingest.received.length = 0;
+  for (let i = 0; i < 600; i++) await app.get(`/random-${i}/page`);
+  await app.get("/users/9");
+  await new Promise((r) => setTimeout(r, 50));
+
+  await AppAgent.shutdown();
+  const { metrics, dropped_count } = ingest.received.find((r) => r.body.type === "http").body;
+  assert.equal(dropped_count, 0);
+  assert.ok(metrics.some((m) => m.route === "/users/:id" && m.status === 200), "real route kept");
+  const perPath = metrics.filter((m) => m.route.startsWith("/random-"));
+  assert.equal(perPath.length, 50, "unmatched paths get their own small budget");
+  const rest = metrics.find((m) => m.route === "<unmatched>");
+  assert.equal(rest.status, 404);
+  assert.equal(rest.count, 550);
+});
+
+test("requests the client abandons are recorded as 499 instead of vanishing", async () => {
+  ingest.received.length = 0;
+  const controller = new AbortController();
+  const pending = app.get("/slow", { signal: controller.signal }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 100));
+  controller.abort();
+  await pending;
+  await new Promise((r) => setTimeout(r, 50));
+
+  await AppAgent.shutdown();
+  const { metrics } = ingest.received.find((r) => r.body.type === "http").body;
+  const slow = metrics.filter((m) => m.route === "/slow");
+  assert.deepEqual(slow.map((m) => m.status), [499]);
+  assert.equal(slow[0].errCount, 0, "a client giving up is not a server error");
+  assert.ok(slow[0].buckets.some((b) => b.le === 100 || b.le === 250), JSON.stringify(slow[0].buckets));
+});
+
+test("error messages are scrubbed before they leave the process", async () => {
+  ingest.received.length = 0;
+  await app.get("/leak");
+  await AppAgent.shutdown();
+  const [error] = ingest.received.find((r) => r.body.type === "error").body.errors;
+  assert.equal(error.message, 'E11000 duplicate key error dup key: { email: "<email>" }');
 });

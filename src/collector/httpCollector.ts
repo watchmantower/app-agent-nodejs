@@ -1,5 +1,5 @@
-import { HttpMetricsStore } from '../http/express';
-// src/collector/httpCollector.ts
+import { HttpMetricsStore } from "../http/express";
+
 export class HttpCollector {
   private store = new HttpMetricsStore();
 
@@ -8,12 +8,14 @@ export class HttpCollector {
     route: string;
     status: number;
     durationMs: number;
+    matched?: boolean;
   }) {
     this.store.record(
       input.method,
       input.route,
       input.status,
-      input.durationMs
+      input.durationMs,
+      input.matched ?? true
     );
   }
 
@@ -31,5 +33,9 @@ export class HttpCollector {
 
   size() {
     return this.store.size();
+  }
+
+  unmatchedSize() {
+    return this.store.unmatchedSize();
   }
 }
