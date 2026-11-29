@@ -171,6 +171,7 @@ Unknown options are also rejected at runtime:
 | `scannerTraffic.report` | No | `false` | Sends scanner traffic as a `type: "security"` payload. |
 | `scannerTraffic.patterns` | No | - | Additional path prefixes or regular expressions treated as scanner/probe traffic. |
 | `maxRoutes` | No | `500` | Maximum unique route/status keys kept per flush interval. |
+| `maxUnmatchedRoutes` | No | `50` | Maximum distinct paths kept per flush interval for requests that matched no Express route. Further ones are counted under `<unmatched>`. |
 | `maxRouteLength` | No | `160` | Maximum normalized route length. |
 | `ignorePaths` | No | Built-in static/noise paths | Additional paths ignored before sampling and collection. Values are merged with defaults. |
 | `maxErrors` | No | `100` | Maximum unique error fingerprints kept per flush interval. |
@@ -179,11 +180,13 @@ Unknown options are also rejected at runtime:
 | `runtimeTelemetry.enabled` | No | `false` | Enables process/runtime telemetry collection. |
 | `runtimeTelemetry.intervalSec` | No | `60` | Runtime telemetry interval in seconds. Must be an integer between `10` and `3600`. |
 | `runtimeTelemetry.eventLoopDelay` | No | `true` | Enables Node.js event loop delay histogram collection. |
+| `runtimeTelemetry.gc` | No | `true` | Enables garbage collection count/duration telemetry. |
 | `runtimeTelemetry.getActiveChecks` | No | - | Optional callback returning active work count. |
 | `runtimeTelemetry.getQueuedJobs` | No | - | Optional callback returning queued job count. |
 | `runtimeTelemetry.getCompletedChecks` | No | - | Optional callback returning completed work count. |
 | `runtimeTelemetry.getFailedChecks` | No | - | Optional callback returning failed work count. |
 | `runtimeTelemetry.getRedisStatus` | No | - | Optional callback returning Redis/client status. |
+| `handleSignals` | No | `true` | Flushes buffered telemetry on `SIGINT`/`SIGTERM`. The agent never calls `process.exit()`; see [Shutdown](#shutdown). |
 
 ## HTTP Metrics
 
@@ -199,6 +202,17 @@ Unknown options are also rejected at runtime:
 Express route patterns are preferred when available, for example `/users/:id`.
 Fallback paths mask numeric IDs, UUIDs, long hex/base64-like values, emails, and
 very long path segments.
+
+Requests that matched no Express route (404s, crawler and bot noise,
+middleware-only responses) have their own budget of `maxUnmatchedRoutes`
+distinct paths per interval. Beyond that they are counted under the single route
+`<unmatched>`, so a burst of random URLs can never push your real routes out of
+the `maxRoutes` budget.
+
+When the client closes the connection before the response is finished (a client
+timeout, a closed tab), the request is recorded with status `499` and the time it
+had been running. Those are often the slowest requests, so they are counted
+rather than dropped. `499` is not counted as a server error.
 
 ## Error Capture
 
@@ -237,12 +251,23 @@ By default, error capture sends aggregate-safe fields:
 - normalized route
 - status
 - error name
-- truncated message
+- scrubbed, truncated message
 - fingerprint
 - count
 
-Stack traces are disabled by default. Request body, headers, and query strings
-are never captured.
+Error messages often carry user data (a duplicate-key error quotes the value, an
+upstream error includes the URL), so the message is scrubbed before it is sent:
+email addresses, URL query strings, credentials in URLs, `Bearer`/`Basic`
+values, long hex IDs, long opaque tokens and long digit runs are replaced with
+placeholders such as `<email>` or `<query>`.
+
+```txt
+dup key: { email: "jane@example.com" }  ->  dup key: { email: "<email>" }
+```
+
+Scrubbing is pattern based and cannot recognise every kind of personal data, so
+avoid putting such data into error messages. Stack traces are disabled by
+default. Request body, headers, and query strings are never captured.
 
 ## Scanner Traffic
 
@@ -320,6 +345,28 @@ Collected runtime fields:
 User callbacks are wrapped in `try/catch`; failures are reported as `null` and
 never affect the host application.
 
+## Shutdown
+
+Telemetry is buffered for up to `flushIntervalSec`, so flush it before the
+process exits. The agent never calls `process.exit()` and never takes over your
+shutdown.
+
+If your application has its own signal handler, await `AppAgent.shutdown()` in
+it. Your handler stays in charge of when and with which code the process exits:
+
+```js
+process.on("SIGTERM", async () => {
+  await AppAgent.shutdown();
+  await server.close();
+  await db.close();
+  process.exit(0);
+});
+```
+
+If nothing else listens for `SIGINT`/`SIGTERM`, the agent flushes and then
+re-raises the signal, so the process terminates exactly as it would without the
+agent. Set `handleSignals: false` to keep the agent away from signals entirely.
+
 ## Ignored Paths
 
 The agent ignores common static and crawler paths by default:
@@ -371,7 +418,7 @@ HTTP payloads are aggregated and sent like this:
   },
   "agent": {
     "name": "app-agent-nodejs",
-    "version": "0.0.5"
+    "version": "0.1.0"
   },
   "timestamp": 1786275759631,
   "interval_sec": 60,
@@ -438,17 +485,23 @@ this package.
 - Do not enable `debug` in normal production traffic unless you are diagnosing an issue.
 - Ingest failures are swallowed so the monitored application keeps running.
 - The ingest endpoint is managed by the package and cannot be changed through `AppAgent.init()`.
+  For local development only, `WT_APP_AGENT_DEV_ENDPOINT` overrides it when `NODE_ENV` is not `production`;
+  never set it on a production host.
+- Ingest responses other than 2xx are logged with `debug: true`. A rejected token (HTTP 401/403) is
+  reported once with `console.warn` even without `debug`.
 - Unknown config options throw during `AppAgent.init()`.
 - `flushIntervalSec` and `runtimeTelemetry.intervalSec` must be between `10` and `3600`.
 - Duration buckets only include non-zero buckets.
 - The open-ended duration bucket is serialized as `"+Inf"`.
-- `SIGINT` and `SIGTERM` trigger a final flush before process exit.
+- `SIGINT` and `SIGTERM` trigger a final flush; the agent never calls `process.exit()` (see [Shutdown](#shutdown)).
+- Requires Node.js 20 or newer. Express 4 and 5 are supported.
 
 ## Development
 
 ```bash
 npm install
 npm run build
+npm test   # build + node:test, including real host processes for signal handling
 ```
 
 The package is written in TypeScript and publishes the compiled `dist` directory.

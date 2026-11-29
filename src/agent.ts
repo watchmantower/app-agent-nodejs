@@ -46,12 +46,14 @@ const APP_AGENT_CONFIG_KEYS = new Set([
   "http",
   "scannerTraffic",
   "maxRoutes",
+  "maxUnmatchedRoutes",
   "maxRouteLength",
   "ignorePaths",
   "maxErrors",
   "maxErrorMessageLength",
   "maxErrorStackLength",
   "runtimeTelemetry",
+  "handleSignals",
 ]);
 const HTTP_TELEMETRY_KEYS = new Set([
   "enabled",
@@ -80,6 +82,8 @@ const AGENT_VERSION = (() => {
     return "unknown";
   }
 })();
+
+const USER_AGENT = `${AGENT_NAME}/${AGENT_VERSION} node/${process.version}`;
 
 function clampNumber(value: number | undefined, fallback: number, min: number, max: number) {
   if (typeof value !== "number" || Number.isNaN(value)) return fallback;
@@ -125,8 +129,9 @@ class AppAgentImpl {
   private scannerTrafficCollector = new ScannerTrafficCollector();
   private flushTimer?: NodeJS.Timeout;
   private runtimeTimer?: NodeJS.Timeout;
-  private flushing = false;
-  private runtimeFlushing = false;
+  // In-flight flushes, so shutdown() can wait for a timer flush that is already sending.
+  private flushInFlight?: Promise<void>;
+  private runtimeFlushInFlight?: Promise<void>;
 
   private signalsBound = false;
 
@@ -140,7 +145,10 @@ class AppAgentImpl {
   }
 
   init(config: AppAgentConfig) {
-    if (this.initialized) return;
+    if (this.initialized) {
+      if (config?.debug || this.config?.debug) console.warn("[AppAgent] init() called more than once; the first configuration is kept.");
+      return;
+    }
     validateKnownKeys(config, APP_AGENT_CONFIG_KEYS, "config");
     if (!config?.token) throw new Error("AppAgent token is required");
     if (!config?.service) throw new Error("AppAgent service is required");
@@ -173,6 +181,7 @@ class AppAgentImpl {
     );
     this.config.timeoutMs = clampNumber(this.config.timeoutMs, 2000, 100, 30000);
     this.config.maxRoutes = clampNumber(this.config.maxRoutes, 500, 1, 10000);
+    this.config.maxUnmatchedRoutes = clampNumber(this.config.maxUnmatchedRoutes, 50, 0, this.config.maxRoutes);
     this.config.maxRouteLength = clampNumber(this.config.maxRouteLength, 160, 16, 500);
     this.config.maxErrors = clampNumber(this.config.maxErrors, DEFAULT_MAX_ERRORS, 1, 10000);
     this.config.maxErrorMessageLength = clampNumber(this.config.maxErrorMessageLength, DEFAULT_MAX_ERROR_MESSAGE_LENGTH, 50, 4000);
@@ -207,6 +216,7 @@ class AppAgentImpl {
     }
     return createExpressMiddleware(this.httpCollector, {
       maxRoutes: this.config!.maxRoutes,
+      maxUnmatchedRoutes: this.config!.maxUnmatchedRoutes,
       maxRouteLength: this.config!.maxRouteLength,
       ignorePaths: this.config!.ignorePaths,
       sampleRate: this.config!.sampleRate,
@@ -232,21 +242,24 @@ class AppAgentImpl {
   }
 
   // ---------- FLUSH ----------
+  // Final flush on SIGINT/SIGTERM without taking over the host's shutdown:
+  // the agent never calls process.exit(). If the host has its own handler, that
+  // handler decides when the process exits (and should await AppAgent.shutdown()).
+  // If nobody else listens, the signal is re-raised after the flush so Node's
+  // default behaviour (terminate with 128 + signal number) still applies.
   private bindSignalsOnce() {
-    if (this.signalsBound) return;
+    if (this.signalsBound || this.config!.handleSignals === false) return;
     this.signalsBound = true;
 
-    const handler = async (signal: string) => {
-      try {
-        this.log(`[AppAgent] received ${signal}, shutting down...`);
-        await this.shutdown();
-      } finally {
-        process.exit(0);
-      }
-    };
-
-    process.once("SIGINT", () => handler("SIGINT"));
-    process.once("SIGTERM", () => handler("SIGTERM"));
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.once(signal, () => {
+        this.log(`[AppAgent] received ${signal}, flushing...`);
+        this.shutdown().finally(() => {
+          if (process.listenerCount(signal) > 0) return;
+          process.kill(process.pid, signal);
+        });
+      });
+    }
   }
 
   private startFlushTimer() {
@@ -272,121 +285,35 @@ class AppAgentImpl {
     this.runtimeTimer.unref?.();
   }
 
-  private async flush() {
-    if (this.flushing) return;
-    this.flushing = true;
-
-    try {
-      const { metrics, droppedCount } = this.httpCollector.snapshotAndReset();
-      const { errors, droppedCount: droppedErrorCount } = this.errorCollector.snapshotAndReset();
-      const { metrics: scannerTraffic } = this.scannerTrafficCollector.snapshotAndReset();
-
-      if (metrics.length || droppedCount) {
-        const payload = {
-          v: 1,
-          type: "http",
-          application: {
-            service: this.config!.service,
-            env: this.config!.env,
-            runtime: "nodejs",
-          },
-          agent: {
-            name: AGENT_NAME,
-            version: AGENT_VERSION,
-          },
-          timestamp: Date.now(),
-          interval_sec: this.config!.flushIntervalSec,
-          sample_rate: this.config!.sampleRate,
-          dropped_count: droppedCount,
-          metrics,
-        };
-
-        this.log("[AppAgent][flush]", payload);
-
-        await sendIngest(
-          getIngestEndpoint(),
-          this.config!.token,
-          payload,
-          this.config!.timeoutMs
-        );
-      }
-
-      if (errors.length || droppedErrorCount) {
-        const payload = {
-          v: 1,
-          type: "error",
-          application: {
-            service: this.config!.service,
-            env: this.config!.env,
-            runtime: "nodejs",
-          },
-          agent: {
-            name: AGENT_NAME,
-            version: AGENT_VERSION,
-          },
-          timestamp: Date.now(),
-          interval_sec: this.config!.flushIntervalSec,
-          dropped_count: droppedErrorCount,
-          errors,
-        };
-
-        this.log("[AppAgent][flush:error]", payload);
-
-        await sendIngest(
-          getIngestEndpoint(),
-          this.config!.token,
-          payload,
-          this.config!.timeoutMs
-        );
-      }
-
-      if (scannerTraffic.length) {
-        const payload = {
-          v: 1,
-          type: "security",
-          application: {
-            service: this.config!.service,
-            env: this.config!.env,
-            runtime: "nodejs",
-          },
-          agent: {
-            name: AGENT_NAME,
-            version: AGENT_VERSION,
-          },
-          timestamp: Date.now(),
-          interval_sec: this.config!.flushIntervalSec,
-          security: {
-            scannerTraffic,
-          },
-        };
-
-        this.log("[AppAgent][flush:security]", payload);
-
-        await sendIngest(
-          getIngestEndpoint(),
-          this.config!.token,
-          payload,
-          this.config!.timeoutMs
-        );
-      }
-    } finally {
-      this.flushing = false;
+  private flush() {
+    if (!this.flushInFlight) {
+      this.flushInFlight = this.sendBuffered().finally(() => {
+        this.flushInFlight = undefined;
+      });
     }
+    return this.flushInFlight;
   }
 
-  private async flushRuntime() {
-    if (this.runtimeFlushing) return;
-    const runtimeTelemetry = this.config?.runtimeTelemetry;
-    if (!runtimeTelemetry?.enabled) return;
+  private flushRuntime() {
+    if (!this.runtimeFlushInFlight) {
+      this.runtimeFlushInFlight = this.sendRuntime().finally(() => {
+        this.runtimeFlushInFlight = undefined;
+      });
+    }
+    return this.runtimeFlushInFlight;
+  }
 
-    this.runtimeFlushing = true;
+  private async sendBuffered() {
+    const { metrics, droppedCount } = this.httpCollector.snapshotAndReset();
+    const { errors, droppedCount: droppedErrorCount } = this.errorCollector.snapshotAndReset();
+    const { metrics: scannerTraffic } = this.scannerTrafficCollector.snapshotAndReset();
 
-    try {
-      const intervalSec = runtimeTelemetry.intervalSec ?? DEFAULT_RUNTIME_INTERVAL_SEC;
-      const runtime = this.runtimeCollector.snapshotAndReset(runtimeTelemetry);
+    const sends: Array<Promise<void>> = [];
+
+    if (metrics.length || droppedCount) {
       const payload = {
         v: 1,
-        type: "runtime",
+        type: "http",
         application: {
           service: this.config!.service,
           env: this.config!.env,
@@ -397,23 +324,116 @@ class AppAgentImpl {
           version: AGENT_VERSION,
         },
         timestamp: Date.now(),
-        interval_sec: intervalSec,
-        runtime,
+        interval_sec: this.config!.flushIntervalSec,
+        sample_rate: this.config!.sampleRate,
+        dropped_count: droppedCount,
+        metrics,
       };
 
-      this.log("[AppAgent][flush:runtime]", payload);
+      this.log("[AppAgent][flush]", payload);
 
-      await sendIngest(
-        getIngestEndpoint(),
-        this.config!.token,
-        payload,
-        this.config!.timeoutMs
-      );
-    } finally {
-      this.runtimeFlushing = false;
+      sends.push(this.send(payload));
+    }
+
+    if (errors.length || droppedErrorCount) {
+      const payload = {
+        v: 1,
+        type: "error",
+        application: {
+          service: this.config!.service,
+          env: this.config!.env,
+          runtime: "nodejs",
+        },
+        agent: {
+          name: AGENT_NAME,
+          version: AGENT_VERSION,
+        },
+        timestamp: Date.now(),
+        interval_sec: this.config!.flushIntervalSec,
+        dropped_count: droppedErrorCount,
+        errors,
+      };
+
+      this.log("[AppAgent][flush:error]", payload);
+
+      sends.push(this.send(payload));
+    }
+
+    if (scannerTraffic.length) {
+      const payload = {
+        v: 1,
+        type: "security",
+        application: {
+          service: this.config!.service,
+          env: this.config!.env,
+          runtime: "nodejs",
+        },
+        agent: {
+          name: AGENT_NAME,
+          version: AGENT_VERSION,
+        },
+        timestamp: Date.now(),
+        interval_sec: this.config!.flushIntervalSec,
+        security: {
+          scannerTraffic,
+        },
+      };
+
+      this.log("[AppAgent][flush:security]", payload);
+
+      sends.push(this.send(payload));
+    }
+
+    // Independent payloads go out together so shutdown waits for one timeout, not three.
+    await Promise.all(sends);
+  }
+
+  private async sendRuntime() {
+    const runtimeTelemetry = this.config?.runtimeTelemetry;
+    if (!runtimeTelemetry?.enabled) return;
+
+    const intervalSec = runtimeTelemetry.intervalSec ?? DEFAULT_RUNTIME_INTERVAL_SEC;
+    const runtime = this.runtimeCollector.snapshotAndReset(runtimeTelemetry);
+    const payload = {
+      v: 1,
+      type: "runtime",
+      application: {
+        service: this.config!.service,
+        env: this.config!.env,
+        runtime: "nodejs",
+      },
+      agent: {
+        name: AGENT_NAME,
+        version: AGENT_VERSION,
+      },
+      timestamp: Date.now(),
+      interval_sec: intervalSec,
+      runtime,
+    };
+
+    this.log("[AppAgent][flush:runtime]", payload);
+
+    await this.send(payload);
+  }
+
+  private tokenRejectionWarned = false;
+
+  private async send(payload: { type: string }) {
+    const result = await sendIngest(getIngestEndpoint(), this.config!.token, payload, this.config!.timeoutMs, USER_AGENT);
+    if (result.status !== null && result.status >= 200 && result.status < 300) return;
+
+    this.log(`[AppAgent] ingest of ${payload.type} payload failed`, result);
+    // A wrong or revoked token otherwise fails silently forever: say it once, even without debug.
+    if ((result.status === 401 || result.status === 403) && !this.tokenRejectionWarned) {
+      this.tokenRejectionWarned = true;
+      console.warn(`[AppAgent] Watchman Tower rejected the App Agent token (HTTP ${result.status}). Telemetry is not being recorded.`);
     }
   }
 
+  /**
+   * Stops the timers and sends whatever is still buffered. Call it from your own
+   * shutdown handler (and await it) before the process exits.
+   */
   async shutdown() {
     try {
       if (this.flushTimer) {
@@ -424,8 +444,9 @@ class AppAgentImpl {
         clearInterval(this.runtimeTimer);
         this.runtimeTimer = undefined;
       }
-      await this.flush();
-      await this.flushRuntime();
+      // A timer flush may already be sending; wait for it, then send what is left.
+      await Promise.all([this.flushInFlight, this.runtimeFlushInFlight]);
+      await Promise.all([this.flush(), this.flushRuntime()]);
       this.runtimeCollector.stop();
     } catch {}
   }

@@ -19,6 +19,12 @@ export type AppAgentConfig = {
   scannerTraffic?: ScannerTrafficOptions;
   /** Maximum unique route/status keys kept per flush interval. Defaults to 500. */
   maxRoutes?: number;
+  /**
+   * Maximum distinct paths kept per flush interval for requests that matched no
+   * Express route (404s, scanner noise, middleware-only responses). Further ones
+   * are counted under the single route "<unmatched>". Defaults to 50.
+   */
+  maxUnmatchedRoutes?: number;
   /** Maximum normalized route length before truncation. Defaults to 160. */
   maxRouteLength?: number;
   /** Additional path prefixes or regular expressions ignored before sampling. Merged with built-in static/noise paths. */
@@ -31,6 +37,13 @@ export type AppAgentConfig = {
   maxErrorStackLength?: number;
   /** Optional process/runtime telemetry collection such as memory, CPU, event loop delay, workload, and Redis status. */
   runtimeTelemetry?: RuntimeTelemetryOptions;
+  /**
+   * Flushes buffered telemetry on SIGINT/SIGTERM. Defaults to true. The agent never
+   * calls process.exit(): if your app has its own signal handler it keeps control of
+   * the exit (await AppAgent.shutdown() in it); otherwise the signal is re-raised
+   * after the flush so the process terminates as it would without the agent.
+   */
+  handleSignals?: boolean;
 };
 
 export type HttpTelemetryOptions = {
@@ -75,6 +88,8 @@ export type ExpressMiddlewareOptions = {
   maxKeys?: number;
   /** Maximum unique route/status keys kept by this middleware instance. */
   maxRoutes?: number;
+  /** Maximum distinct unmatched-route paths kept by this middleware instance. */
+  maxUnmatchedRoutes?: number;
   /** Maximum normalized route length before truncation. */
   maxRouteLength?: number;
   /** Path prefixes or regular expressions ignored by this middleware instance. */

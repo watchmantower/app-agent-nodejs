@@ -60,3 +60,19 @@ test("scanner traffic classification", () => {
   assert.equal(classifyScannerTraffic(req("/.env"), { enabled: false }), null);
   assert.equal(classifyScannerTraffic(req("/internal/debug"), { patterns: ["/internal"] })?.category, "generic_scanner_probe");
 });
+
+test("scrubMessage masks personal data and secrets but keeps the useful part", () => {
+  const { scrubMessage } = require("../dist/http/errorHandler");
+  const cases = {
+    'dup key: { email: "jane.doe@example.com" }': 'dup key: { email: "<email>" }',
+    "GET https://api.example.com/v1/x?token=abc&u=5 returned 500": "GET https://api.example.com/v1/x?<query> returned 500",
+    "mongodb://admin:hunter2@db.local:27017/wt failed": "mongodb://<credentials>@db.local:27017/wt failed",
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig": "Authorization: <credentials>",
+    'Cast to ObjectId failed for value "6aede01d170b09367b3c3fb8"': 'Cast to ObjectId failed for value "<id>"',
+    "key session_abcDEF123ghiJKL456mnoPQR789stuVWX invalid": "key <token> invalid",
+    "User 12345678 not found": "User <number> not found",
+    "connect ECONNREFUSED 127.0.0.1:6379": "connect ECONNREFUSED 127.0.0.1:6379",
+    "Cannot read properties of undefined (reading 'id')": "Cannot read properties of undefined (reading 'id')",
+  };
+  for (const [input, expected] of Object.entries(cases)) assert.equal(scrubMessage(input), expected, input);
+});
